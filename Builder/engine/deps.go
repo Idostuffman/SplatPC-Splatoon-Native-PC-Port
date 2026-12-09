@@ -2,6 +2,7 @@ package engine
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"fmt"
@@ -39,6 +40,13 @@ type dependencyBuilder struct {
 // library left over from a Debug build is built again instead of reused.
 const installStamp = ".splatpc-build-config"
 
+func (b dependencyBuilder) context() context.Context {
+	if b.ctx != nil {
+		return b.ctx
+	}
+	return context.Background()
+}
+
 func (b dependencyBuilder) cmakeExe() string {
 	if b.cmake.exe != "" {
 		return b.cmake.exe
@@ -63,13 +71,16 @@ func (b dependencyBuilder) installedDir(dep sourceDependency) (string, bool) {
 // install builds and installs the dependency unless it already is, and
 // returns the directory holding its installed file.
 func (b dependencyBuilder) install(dep sourceDependency) (string, error) {
+	if err := b.context().Err(); err != nil {
+		return "", err
+	}
 	if dir, ok := b.installedDir(dep); ok {
 		return dir, nil
 	}
 	archive := filepath.Join(b.downloads, dep.archive)
 	if _, err := os.Stat(archive); err != nil {
 		b.log("Downloading %s...", dep.name)
-		if err := downloadFile(dep.url, archive); err != nil {
+		if err := downloadFile(b.context(), dep.url, archive); err != nil {
 			return "", fmt.Errorf("downloading %s: %w", dep.name, err)
 		}
 	}
@@ -111,7 +122,7 @@ func (b dependencyBuilder) install(dep sourceDependency) (string, error) {
 }
 
 func volkDependency(vulkanHeaders string) sourceDependency {
-	options := []string{"-DVOLK_INSTALL=ON"}
+	options := []string{"-DVOLK_INSTALL=ON", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"}
 	if vulkanHeaders != "" {
 		options = append(options, "-DVULKAN_HEADERS_INSTALL_DIR="+vulkanHeaders, "-DCMAKE_PREFIX_PATH="+vulkanHeaders)
 	}
@@ -146,8 +157,33 @@ func curlDependencyFor(goos string) sourceDependency {
 }
 
 // Libraries built from official upstream sources in userspace as static
-// Release libraries, so rebrewu and the game need no system dev packages or extra DLLs.
+// Release libraries, so SplatPortEngine needs no system dev packages or extra DLLs.
 var (
+	sdl3Dependency = sourceDependency{
+		name:    "sdl3-vulkan",
+		url:     "https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz",
+		archive: "SDL3-3.4.22.tar.gz",
+		options: []string{
+			"-DSDL_SHARED=OFF", "-DSDL_STATIC=ON", "-DSDL_TEST_LIBRARY=OFF", "-DSDL_TESTS=OFF",
+			"-DSDL_EXAMPLES=OFF", "-DSDL_OPENGL=OFF", "-DSDL_OPENGLES=OFF", "-DSDL_VULKAN=ON",
+			"-DSDL_RENDER_D3D=OFF", "-DSDL_RENDER_D3D11=OFF", "-DSDL_RENDER_D3D12=OFF",
+			"-DSDL_RENDER_GPU=OFF", "-DSDL_RENDER_METAL=OFF", "-DSDL_RENDER_VULKAN=OFF",
+			"-DSDL_GPU=OFF", "-DSDL_DISABLE_INSTALL_DOCS=ON", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+			"-DSDL_WAYLAND=OFF", "-DSDL_UNIX_CONSOLE_BUILD=ON",
+		},
+		installed: []string{"SDL3Config.cmake", "sdl3-config.cmake"},
+	}
+	glslangDependency = sourceDependency{
+		name:    "glslang-vulkan",
+		url:     "https://github.com/KhronosGroup/glslang/archive/refs/tags/16.4.0.tar.gz",
+		archive: "glslang-16.4.0.tar.gz",
+		options: []string{
+			"-DBUILD_EXTERNAL=OFF", "-DBUILD_SHARED_LIBS=OFF", "-DGLSLANG_TESTS=OFF",
+			"-DENABLE_GLSLANG_BINARIES=OFF", "-DENABLE_HLSL=OFF", "-DENABLE_OPT=OFF",
+			"-DENABLE_RTTI=OFF", "-DGLSLANG_ENABLE_INSTALL=ON", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
+		},
+		installed: []string{"glslang-config.cmake", "glslangConfig.cmake"},
+	}
 	vulkanHeadersDependency = sourceDependency{
 		name:      "vulkan-headers",
 		url:       "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz",
@@ -165,10 +201,69 @@ var (
 	curlDependency = curlDependencyFor(runtime.GOOS)
 )
 
+// vulkanOnlyMarkers proves the audited static Vulkan-only profile was built,
+// so prefixes predating the markers are rebuilt once with the current profile.
+// (Dependencies.cmake probes the SDL3 library itself to decide whether the
+// OpenGL stubs are needed.)
+var vulkanOnlyMarkers = map[string]string{
+	"sdl3-vulkan":    "SDL3VulkanOnly.cmake",
+	"glslang-vulkan": "GlslangVulkanOnly.cmake",
+}
+
+func ensureVulkanOnlyMarker(prefix, configDir, marker string) {
+	if configDir == "" || marker == "" {
+		return
+	}
+	path := filepath.Join(configDir, marker)
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	_ = os.MkdirAll(configDir, 0755)
+	_ = os.WriteFile(path, []byte("# Audited static Vulkan-only profile.\n"), 0644)
+}
+
+func installGraphicsDependencies(b dependencyBuilder) error {
+	// Prefixes installed before the Vulkan-only markers existed (notably SDL
+	// built with Wayland ON) are rebuilt once with the current profile.
+	for _, dep := range []sourceDependency{sdl3Dependency, glslangDependency} {
+		prefix := b.prefix(dep)
+		if _, err := os.Stat(prefix); err != nil {
+			continue
+		}
+		if _, ok := findConfigDir(prefix, dep.installed...); !ok {
+			continue
+		}
+		marker := vulkanOnlyMarkers[dep.name]
+		found := false
+		_ = filepath.WalkDir(prefix, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() && entry.Name() == marker {
+				found = true
+			}
+			return nil
+		})
+		if !found {
+			b.log("Rebuilding %s with the current Vulkan-only profile...", dep.name)
+			_ = os.RemoveAll(prefix)
+			_ = os.RemoveAll(filepath.Join(b.buildDir, dep.name+"-build"))
+		}
+	}
+	sdlDir, err := b.install(sdl3Dependency)
+	if err != nil {
+		return err
+	}
+	ensureVulkanOnlyMarker(b.prefix(sdl3Dependency), sdlDir, vulkanOnlyMarkers[sdl3Dependency.name])
+	glslangDir, err := b.install(glslangDependency)
+	if err != nil {
+		return err
+	}
+	ensureVulkanOnlyMarker(b.prefix(glslangDependency), glslangDir, vulkanOnlyMarkers[glslangDependency.name])
+	return nil
+}
+
 // zlibStaticNames are the static library names zlib's CMake build installs.
 var zlibStaticNames = []string{"zlibstatic.lib", "zs.lib", "libzlibstatic.a", "libz.a"}
 
-// bundledLibraries holds the CMake definitions pointing rebrewu and the game
+// bundledLibraries holds the CMake definitions pointing SplatPortEngine
 // at the libraries the Builder built.
 type bundledLibraries struct {
 	vulkanHeaders string // install prefix, empty when the system provides it
@@ -255,40 +350,55 @@ const (
 	miniaudioSHA256 = "ac7af4de748b7e26b777f37e01cee313a308a7296a3eb080e2906b320cc55c89"
 	nlohmannURL     = "https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp"
 	nlohmannSHA256  = "9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6"
+	catch2URL       = "https://github.com/catchorg/Catch2/archive/refs/tags/v3.7.1.tar.gz"
 )
 
-// prepareHeaderDependencies downloads imgui, miniaudio, and nlohmann/json
-// from official upstream URLs so CMake never needs git at configure time.
-func prepareHeaderDependencies(b dependencyBuilder, recompilerDir string, libs *bundledLibraries) error {
-	// 1. nlohmann/json.hpp
-	jsonTarget := filepath.Join(recompilerDir, "third_party", "nlohmann", "json.hpp")
+// prepareHeaderDependencies downloads imgui, miniaudio, nlohmann/json, and
+// (when building tests) Catch2 into build/ from official upstream URLs so
+// CMake never needs git or network access at configure time and never mutates
+// the source tree.
+func prepareHeaderDependencies(b dependencyBuilder, includeTests bool, libs *bundledLibraries) error {
+	if err := b.context().Err(); err != nil {
+		return err
+	}
+	// 1. nlohmann/json.hpp installed as a local CMake package under build/deps/nlohmann_json
+	nlohmannPrefix := filepath.Join(b.prefixRoot, "nlohmann_json")
+	jsonTarget := filepath.Join(nlohmannPrefix, "include", "nlohmann", "json.hpp")
 	if _, err := os.Stat(jsonTarget); err != nil {
 		jsonArchive := filepath.Join(b.downloads, "nlohmann-json-3.11.3.hpp")
-		if err := ensureVerifiedDownload(jsonArchive, nlohmannURL, nlohmannSHA256, "nlohmann/json", b.log); err != nil {
+		if err := ensureVerifiedDownload(b.context(), jsonArchive, nlohmannURL, nlohmannSHA256, "nlohmann/json", b.log); err != nil {
 			return err
 		}
 		if err := copySingleFile(jsonArchive, jsonTarget); err != nil {
 			return err
 		}
 	}
+	nlohmannCfgDir, err := writeNlohmannConfig(nlohmannPrefix)
+	if err != nil {
+		return err
+	}
+	libs.gameDefines = append(libs.gameDefines, "-Dnlohmann_json_DIR="+nlohmannCfgDir)
+	libs.prefixes = append(libs.prefixes, nlohmannPrefix)
 
-	// 2. miniaudio.h
-	miniaudioTarget := filepath.Join(recompilerDir, "third_party", "miniaudio.h")
+	// 2. miniaudio.h staged into build/miniaudio-source for FetchContent
+	miniaudioSource := filepath.Join(b.buildDir, "miniaudio-source")
+	miniaudioTarget := filepath.Join(miniaudioSource, "miniaudio.h")
 	if _, err := os.Stat(miniaudioTarget); err != nil {
 		miniaudioCache := filepath.Join(b.downloads, "miniaudio-0.11.25.h")
-		if err := ensureVerifiedDownload(miniaudioCache, miniaudioURL, miniaudioSHA256, "miniaudio", b.log); err != nil {
+		if err := ensureVerifiedDownload(b.context(), miniaudioCache, miniaudioURL, miniaudioSHA256, "miniaudio", b.log); err != nil {
 			return err
 		}
 		if err := copySingleFile(miniaudioCache, miniaudioTarget); err != nil {
 			return err
 		}
 	}
+	libs.gameDefines = append(libs.gameDefines, "-DFETCHCONTENT_SOURCE_DIR_MINIAUDIO="+miniaudioSource)
 
 	// 3. Dear ImGui (docking)
 	imguiArchive := filepath.Join(b.downloads, "imgui-docking.tar.gz")
 	if _, err := os.Stat(imguiArchive); err != nil {
 		b.log("Downloading Dear ImGui (docking)...")
-		if err := downloadFile(imguiDockingURL, imguiArchive); err != nil {
+		if err := downloadFile(b.context(), imguiDockingURL, imguiArchive); err != nil {
 			return fmt.Errorf("downloading imgui: %w", err)
 		}
 	}
@@ -303,10 +413,60 @@ func prepareHeaderDependencies(b dependencyBuilder, recompilerDir string, libs *
 		}
 	}
 	libs.gameDefines = append(libs.gameDefines, "-DFETCHCONTENT_SOURCE_DIR_IMGUI="+imguiSource)
+
+	// 4. Catch2 v3.7.1 when building the test suite
+	if includeTests {
+		catch2Archive := filepath.Join(b.downloads, "Catch2-3.7.1.tar.gz")
+		if _, err := os.Stat(catch2Archive); err != nil {
+			b.log("Downloading Catch2 v3.7.1...")
+			if err := downloadFile(b.context(), catch2URL, catch2Archive); err != nil {
+				return fmt.Errorf("downloading Catch2: %w", err)
+			}
+		}
+		catch2Source := filepath.Join(b.buildDir, "catch2-source")
+		if _, err := os.Stat(filepath.Join(catch2Source, "CMakeLists.txt")); err != nil {
+			_ = os.RemoveAll(catch2Source)
+			if err := os.MkdirAll(catch2Source, 0755); err != nil {
+				return err
+			}
+			if err := extractTarGzStrip1(catch2Archive, catch2Source); err != nil {
+				return fmt.Errorf("extracting Catch2: %w", err)
+			}
+		}
+		libs.gameDefines = append(libs.gameDefines, "-DFETCHCONTENT_SOURCE_DIR_CATCH2="+catch2Source)
+	}
 	return nil
 }
 
-func ensureVerifiedDownload(dest, url, expectedHash, label string, log logFunc) error {
+func writeNlohmannConfig(prefix string) (string, error) {
+	cfgDir := filepath.Join(prefix, "lib", "cmake", "nlohmann_json")
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		return "", err
+	}
+	cfgPath := filepath.Join(cfgDir, "nlohmann_jsonConfig.cmake")
+	content := `if(NOT TARGET nlohmann_json::nlohmann_json)
+    add_library(nlohmann_json INTERFACE)
+    add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json)
+    get_filename_component(_nlohmann_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+    target_include_directories(nlohmann_json INTERFACE "${_nlohmann_prefix}/include")
+endif()
+`
+	if existing, err := os.ReadFile(cfgPath); err == nil && bytes.Equal(existing, []byte(content)) {
+		return cfgDir, nil
+	}
+	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
+		return "", err
+	}
+	return cfgDir, nil
+}
+
+func ensureVerifiedDownload(ctx context.Context, dest, url, expectedHash, label string, log logFunc) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := os.Stat(dest); err == nil {
 		if h, hErr := fileHash(dest); hErr == nil && (expectedHash == "" || strings.EqualFold(h, expectedHash)) {
 			return nil
@@ -314,7 +474,7 @@ func ensureVerifiedDownload(dest, url, expectedHash, label string, log logFunc) 
 		_ = os.Remove(dest)
 	}
 	log("Downloading %s...", label)
-	if err := downloadFile(url, dest); err != nil {
+	if err := downloadFile(ctx, url, dest); err != nil {
 		return fmt.Errorf("downloading %s: %w", label, err)
 	}
 	if expectedHash != "" {

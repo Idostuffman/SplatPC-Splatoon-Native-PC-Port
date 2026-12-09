@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 )
@@ -64,6 +63,8 @@ func LoadSettingsIni(filePath string, cfg *Configuration) error {
 			}
 		case "mouse_direct":
 			cfg.MouseDirect = (val != "0")
+		case "disable_auto_pitch":
+			cfg.DisableAutoPitch = (val != "0")
 		case "volume":
 			if n, err := strconv.Atoi(val); err == nil {
 				cfg.Volume = n
@@ -96,6 +97,23 @@ func LoadSettingsIni(filePath string, cfg *Configuration) error {
 			}
 		case "hd_textures", "upscale_textures":
 			cfg.UpscaleTextures = (val != "0")
+		case "online_server":
+			cfg.OnlineServer = val
+			cfg.EnableOnline = (val != "")
+		case "online_register":
+			cfg.OnlineRegister = val
+		case "online_account":
+			cfg.OnlineAccount = val
+		case "online_boss":
+			cfg.OnlineBoss = val
+		case "online_nncs1":
+			cfg.OnlineNncs1 = val
+		case "online_nncs2":
+			cfg.OnlineNncs2 = val
+		case "pseudo":
+			if val != "" {
+				cfg.PlayerName = val
+			}
 		}
 	}
 	return nil
@@ -107,8 +125,21 @@ func LoadSettingsIni(filePath string, cfg *Configuration) error {
 func WriteSettingsIni(cfg Configuration, outFolder string) error {
 	filePath := filepath.Join(outFolder, "settings.ini")
 
+	onlineServerVal := ""
+	online := map[string]string{"online_register": "", "online_account": "", "online_boss": "", "online_nncs1": "", "online_nncs2": ""}
+	if cfg.EnableOnline {
+		onlineServerVal = strings.TrimSpace(cfg.OnlineServer)
+		online["online_register"] = strings.TrimSpace(cfg.OnlineRegister)
+		online["online_account"] = strings.TrimSpace(cfg.OnlineAccount)
+		online["online_boss"] = strings.TrimSpace(cfg.OnlineBoss)
+		online["online_nncs1"] = strings.TrimSpace(cfg.OnlineNncs1)
+		online["online_nncs2"] = strings.TrimSpace(cfg.OnlineNncs2)
+	}
+
 	managedValues := map[string]string{
 		"player_name":       cfg.PlayerName,
+		"pseudo":            cfg.PlayerName,
+		"online_server":     onlineServerVal,
 		"resolution":        cfg.Resolution,
 		"plaza_60fps":       strconv.Itoa(boolToInt(cfg.Plaza60FPS)),
 		"frame_rate":        strconv.Itoa(cfg.FrameRate),
@@ -118,9 +149,10 @@ func WriteSettingsIni(cfg Configuration, outFolder string) error {
 		"gyro":              strconv.Itoa(boolToInt(cfg.Gyro)),
 		"gyro_sensitivity":  strconv.Itoa(cfg.GyroSensitivity),
 		"gyro_invert_pitch": strconv.Itoa(boolToInt(cfg.GyroInvertPitch)),
-		"mouse_sensitivity": strconv.Itoa(cfg.MouseSensitivity),
-		"mouse_direct":      strconv.Itoa(boolToInt(cfg.MouseDirect)),
-		"hd_textures":       strconv.Itoa(boolToInt(cfg.UpscaleTextures)),
+		"mouse_sensitivity":  strconv.Itoa(cfg.MouseSensitivity),
+		"mouse_direct":       strconv.Itoa(boolToInt(cfg.MouseDirect)),
+		"disable_auto_pitch": strconv.Itoa(boolToInt(cfg.DisableAutoPitch)),
+		"hd_textures":        strconv.Itoa(boolToInt(cfg.UpscaleTextures)),
 		"volume":            strconv.Itoa(cfg.Volume),
 		"shader_quality":    strconv.Itoa(cfg.ShaderQuality),
 		"day_cycle":         strconv.Itoa(boolToInt(cfg.DayCycle)),
@@ -128,6 +160,9 @@ func WriteSettingsIni(cfg Configuration, outFolder string) error {
 		"sun_rays":          strconv.Itoa(boolToInt(cfg.SunRays)),
 		"bloom":             strconv.Itoa(cfg.Bloom),
 		"camera_fov":        strconv.Itoa(cfg.CameraFOV),
+	}
+	for key, val := range online {
+		managedValues[key] = val
 	}
 
 	data, err := os.ReadFile(filePath)
@@ -179,6 +214,8 @@ func WriteSettingsIni(cfg Configuration, outFolder string) error {
 	content := fmt.Sprintf(`# Splatoon PC port settings (ESC menu)
 # Configured via SplatPC Builder
 player_name=%s
+pseudo=%s
+online_server=%s
 resolution=%s
 plaza_60fps=%d
 frame_rate=%d
@@ -209,6 +246,7 @@ sway_strength=100
 cloud_speed=100
 wind_direction=0
 mouse_direct=%d
+disable_auto_pitch=%d
 hd_textures=%d
 camera_distance=100
 camera_height=0
@@ -232,6 +270,8 @@ cinema_mode=0
 bindings=2
 `,
 		cfg.PlayerName,
+		cfg.PlayerName,
+		onlineServerVal,
 		cfg.Resolution,
 		boolToInt(cfg.Plaza60FPS),
 		cfg.FrameRate,
@@ -250,13 +290,19 @@ bindings=2
 		cfg.Bloom,
 		cfg.CameraFOV,
 		boolToInt(cfg.MouseDirect),
+		boolToInt(cfg.DisableAutoPitch),
 		boolToInt(cfg.UpscaleTextures),
 	)
 
+	for _, key := range []string{"online_register", "online_account", "online_boss", "online_nncs1", "online_nncs2"} {
+		if online[key] != "" {
+			content += key + "=" + online[key] + "\n"
+		}
+	}
 	return os.WriteFile(filePath, []byte(content), 0644)
 }
 
-// regionMasks are the Cafe region bits the game reads from RBREW_CONSOLE_REGION
+// regionMasks are the Cafe region bits the game reads from SPLATPORT_CONSOLE_REGION
 var regionMasks = map[string]string{"JPN": "0x1", "USA": "0x2", "EUR": "0x4"}
 
 // RegionMask turns a region name into the number the game expects. The game
@@ -272,37 +318,6 @@ func RegionMask(region string) string {
 		return region
 	}
 	return ""
-}
-
-func WriteLauncherScript(cfg Configuration, outFolder string) error {
-	texDumpLineWin := ""
-	texDumpLineLinux := ""
-	if cfg.UpscaleTextures {
-		texDumpLineWin = "set \"RBREW_TEXTURE_DUMP=%~dp0texture-dump\"\n"
-		texDumpLineLinux = "export RBREW_TEXTURE_DUMP=\"$HERE/texture-dump\"\n"
-	}
-
-	if runtime.GOOS == "windows" {
-		scriptPath := filepath.Join(outFolder, "Launch_Splatoon.bat")
-		content := fmt.Sprintf(`@echo off
-set "RBREW_PLAYER_NAME=%s"
-set "RBREW_CONSOLE_LANGUAGE=%d"
-set "RBREW_CONSOLE_REGION=%s"
-%sstart "" "%%~dp0Splatoon.exe" %%*
-`, cfg.PlayerName, cfg.LanguageID, RegionMask(cfg.ConsoleRegion), texDumpLineWin)
-		return os.WriteFile(scriptPath, []byte(content), 0755)
-	}
-
-	// Linux launcher
-	scriptPath := filepath.Join(outFolder, "Splatoon.sh")
-	content := fmt.Sprintf(`#!/usr/bin/env bash
-HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-export RBREW_PLAYER_NAME="%s"
-export RBREW_CONSOLE_LANGUAGE="%d"
-export RBREW_CONSOLE_REGION="%s"
-%sexec "$HERE/Splatoon" "$@"
-`, cfg.PlayerName, cfg.LanguageID, RegionMask(cfg.ConsoleRegion), texDumpLineLinux)
-	return os.WriteFile(scriptPath, []byte(content), 0755)
 }
 
 func boolToInt(b bool) int {

@@ -1,6 +1,7 @@
 # Build outputs, downloads and the installed game are created by SplatPC Builder
 # and must never be committed (they contain or derive from your game files).
 /build/
+build_vscode/
 /Game/
 /Out/
 /dist/
@@ -16,7 +17,7 @@
 *.AppDir/
 *.exe
 
-# Auto-fetched third-party headers
+# Auto-fetched third-party headers/sources
 recompiler/third_party/nlohmann/
 recompiler/third_party/miniaudio.h
 recompiler/third_party/qrcodegen/
@@ -49,14 +50,13 @@ save/
 /recompiler/port/os/snd_core/snd_core_addrs.h
 /recompiler/port/os/stubs/stubs_addrs.h
 /recompiler/port/os/vpad/vpad_addrs.h
+# Generated from Manifest/ by generate_revision_header.py at configure/build time.
 /recompiler/port/runtime/game_revision.h
 /recompiler/port/runtime/game_branch_tables.h
 
 # Tools
 __pycache__/
 *.pyc
-.vs/
-.vscode/
 
 # Local developer artifacts: screenshots, frame dumps, logs and backups made
 # while testing. They stay on disk but are never committed.
@@ -64,7 +64,12 @@ __pycache__/
 /frame_dumps*/
 /gameplay_dumps/
 /validation_results/
-/tools/
+
+# tools/: keep the maintained online native tools/tests.
+/tools/*
+!/tools/tests/
+online_identity.ini
+server.json
 /*.png
 /*.log
 /link_cmd.txt
@@ -72,8 +77,15 @@ __pycache__/
 /original_cpp_emitter.cpp
 /check_parts.py
 
+# Local pre-review scanner : personal dev tool
+/prereview.py
+
+# IDE caches that must never be committed (.vscode/ is tracked on purpose:
+# shared build/debug configs, so do NOT add it here).
+.idea/
+.vs/
 # scripts/: only the maintained tools are tracked. One-off experiment scripts
-# can live here without showing up in git status. Add new tools below.
+# and generated files (such as integrity-manifest.txt) stay untracked.
 /scripts/*
 !/scripts/hd_textures.py
 !/scripts/install-hooks.sh
@@ -85,4 +97,12 @@ __pycache__/
 !/scripts/bundle_builder_assets.py
 !/scripts/tests/
 !/scripts/tests/**
+# Local pre-review test: personal dev tool, stays untracked.
+/scripts/tests/test_prereview.py
+
+# Online config and integrity tool (integrity-manifest.txt is generated at release/build time)
+!/scripts/server.*.txt
+!/scripts/integrity.py
+
+*.lnk
 scripts/tests/**/__pycache__/
