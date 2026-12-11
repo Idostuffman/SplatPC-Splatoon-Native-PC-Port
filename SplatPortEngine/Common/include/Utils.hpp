@@ -20,6 +20,8 @@ public:
     static LogLevel GetLevel();
     static void SetColorEnabled(bool Enabled);
     static bool IsColorEnabled();
+    static void SetLogFile(std::string_view Path);
+    static std::string GetLogFile();
 
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((format(printf, 3, 4)))
@@ -116,9 +118,14 @@ inline std::string GetEnv(std::initializer_list<const char*> Names) {
     return {};
 }
 
+inline constexpr uint32_t NexTokenSize = 0x25Cu;
+
 bool GetEnvFlag(const char* Name, bool Fallback = false);
 bool IsValidIpv4(std::string_view Address);
 bool IsValidUrl(std::string_view Url);
+std::u16string ToMiiName(std::string_view Utf8, std::u16string_view Fallback);
+void FillNexToken(uint8_t* Out, std::string_view Token, std::string_view Password, std::string_view Host,
+                  uint16_t Port);
 
 struct HostMemoryStats {
     uint64_t WorkingSetBytes{0};
